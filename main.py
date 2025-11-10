@@ -1,3 +1,37 @@
+"""
+LangChain+Coze Agent Backend with Precise Source Mapping
+
+This application imports GitHub repositories and indexes them with precise source mapping
+to enable accurate citations in QA responses.
+
+Document Metadata Fields:
+========================
+Each chunk stored in ChromaDB contains the following metadata:
+
+- repo (str): Repository identifier in format "owner/repo"
+- branch (str): Git branch name (e.g., "main", "develop")
+- path (str): Relative file path within the repository
+- blob_sha (str): Git blob SHA hash from GitHub tree API (empty string if unavailable)
+- chunk_index (int): Sequential index of the chunk within the file (0-based)
+- start_line (int): Starting line number of the chunk in the source file (1-based)
+- end_line (int): Ending line number of the chunk in the source file (1-based)
+- file_hash (str): SHA256 hash of the entire file content for deduplication
+
+Intended Use:
+=============
+1. Citations: The /ask endpoint uses start_line and end_line to provide precise
+   file:line-range citations (e.g., "owner/repo/path.py:10-25")
+
+2. Incremental Indexing: The file_hash enables detection of unchanged files
+   to skip re-indexing in future imports (not yet implemented)
+
+3. Change Detection: The blob_sha from Git can be used to detect file changes
+   at the Git level for more efficient updates (not yet implemented)
+
+4. Chunk Navigation: The chunk_index allows reconstructing the original file
+   structure and understanding chunk relationships
+"""
+
 import os, requests, re, hashlib, json
 from fastapi import FastAPI, BackgroundTasks, Response, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
