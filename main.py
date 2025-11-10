@@ -1,4 +1,4 @@
-import os, requests, re
+import os, requests, re, hashlib
 from fastapi import FastAPI, BackgroundTasks, Response, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -58,6 +58,54 @@ def auth_or_403(token: str):
     if token != f"Bearer {BACKEND_TOKEN}" and token != BACKEND_TOKEN:
         raise HTTPException(status_code=403, detail="Invalid backend token")
 
+def compute_file_sha256(text: str) -> str:
+    """Compute SHA256 hash of file text content."""
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+def map_chunks_to_line_ranges(raw: str, chunks: List[str]) -> List[Dict[str, int]]:
+    """
+    Map each chunk to its line range (start_line, end_line) in the raw text.
+    Uses sequential search from previous position to handle overlapping chunks.
+    Returns list of dicts with 'start_line' and 'end_line' (1-based indexing).
+    Falls back to approximate line numbers if exact match not found.
+    """
+    results = []
+    search_from = 0
+    lines = raw.split('\n')
+    
+    for chunk in chunks:
+        # Try to find exact match
+        idx = raw.find(chunk, search_from)
+        
+        if idx == -1:
+            # Fallback: couldn't find exact match, use approximate position
+            # Estimate based on character position ratio
+            ratio = search_from / max(len(raw), 1)
+            approx_line = int(ratio * len(lines)) + 1
+            # Estimate chunk size in lines
+            chunk_lines = chunk.count('\n') + 1
+            results.append({
+                'start_line': max(1, approx_line),
+                'end_line': min(len(lines), approx_line + chunk_lines - 1)
+            })
+            continue
+        
+        # Count lines up to the start of the chunk
+        start_line = raw[:idx].count('\n') + 1
+        
+        # Count lines in the chunk
+        end_line = start_line + chunk.count('\n')
+        
+        results.append({
+            'start_line': start_line,
+            'end_line': end_line
+        })
+        
+        # Update search position for next chunk
+        search_from = idx + len(chunk)
+    
+    return results
+
 def parse_repo(url: str):
     m = re.match(r"https?://github\.com/([^/]+)/([^/]+)(/.*)?", url.strip())
     if not m: raise ValueError("repo_url 需形如 https://github.com/owner/repo")
@@ -90,6 +138,9 @@ def get_tree(owner, repo, branch, token=None):
         raise ValueError(f"访问 GitHub API 失败 (branch='{branch}'): {e}")
 
 def filter_paths(tree, include_ext, subdir, max_files):
+    """
+    Filter tree items and return list of dicts with 'path', 'sha', and 'size'.
+    """
     files=[]
     subdir = subdir.strip("/") if subdir else ""
     for it in tree:
@@ -100,7 +151,11 @@ def filter_paths(tree, include_ext, subdir, max_files):
         if include_ext and ext not in include_ext: continue
         size = it.get("size", 0)
         if isinstance(size,int) and size>1_200_000: continue
-        files.append(p)
+        files.append({
+            'path': p,
+            'sha': it.get('sha', ''),
+            'size': size
+        })
         if len(files)>=max_files: break
     return files
 
@@ -154,6 +209,21 @@ class AskRequest(BaseModel):
     project_name: str
 
 def import_repo_task(req: ImportRequest):
+    """
+    Import repository files into vector store with enhanced metadata.
+    
+    Metadata fields for each chunk:
+    - repo: repository identifier (owner/repo)
+    - branch: git branch name
+    - path: file path within repository
+    - blob_sha: git blob SHA (if available from tree)
+    - chunk_index: index of chunk within file (0-based)
+    - start_line: starting line number in file (1-based)
+    - end_line: ending line number in file (1-based)
+    - file_hash: SHA256 hash of entire file content
+    
+    These fields enable QA answers to reference exact file:line ranges.
+    """
     print(f"[BG Task] Starting import for project {req.project_name}: {req.repo_url}")
     try:
         owner, repo, subdir0 = parse_repo(req.repo_url)
@@ -164,17 +234,42 @@ def import_repo_task(req: ImportRequest):
         
         print(f"[BG Task] Fetching file tree for {owner}/{repo}@{branch_to_use}...")
         tree = get_tree(owner, repo, branch_to_use, token)
-        paths = filter_paths(tree, include, subdir, req.max_files or 800)
-        print(f"[BG Task] Found {len(paths)} files to import.")
+        file_items = filter_paths(tree, include, subdir, req.max_files or 800)
+        print(f"[BG Task] Found {len(file_items)} files to import.")
         
         docs=[]
-        for i, p in enumerate(paths):
-            if i % 20 == 0: print(f"[BG Task] Processing file {i+1}/{len(paths)}: {p}")
+        for i, item in enumerate(file_items):
+            p = item['path']
+            blob_sha = item.get('sha', '')
+            
+            if i % 20 == 0: print(f"[BG Task] Processing file {i+1}/{len(file_items)}: {p}")
             try:
                 txt = fetch_raw(owner, repo, branch_to_use, p, token)
                 if txt.strip():
-                    for chunk in text_splitter.split_text(txt):
-                        docs.append(Document(page_content=chunk, metadata={"repo":f"{owner}/{repo}","branch":branch_to_use,"path":p}))
+                    # Compute file hash
+                    file_hash = compute_file_sha256(txt)
+                    
+                    # Split into chunks
+                    chunks = text_splitter.split_text(txt)
+                    
+                    # Map chunks to line ranges
+                    line_ranges = map_chunks_to_line_ranges(txt, chunks)
+                    
+                    # Create documents with enhanced metadata
+                    for chunk_idx, (chunk, line_range) in enumerate(zip(chunks, line_ranges)):
+                        docs.append(Document(
+                            page_content=chunk,
+                            metadata={
+                                "repo": f"{owner}/{repo}",
+                                "branch": branch_to_use,
+                                "path": p,
+                                "blob_sha": blob_sha,
+                                "chunk_index": chunk_idx,
+                                "start_line": line_range['start_line'],
+                                "end_line": line_range['end_line'],
+                                "file_hash": file_hash
+                            }
+                        ))
             except: continue
         
         print(f"[BG Task] Embedding {len(docs)} chunks...")
@@ -206,7 +301,22 @@ def ask_code(req: AskRequest, authorization: Optional[str]=Header(None)):
         vs = get_vectorstore(req.project_name)
         retriever = vs.as_retriever(search_kwargs={"k": 6})
         rel_docs = retriever.invoke(req.question)
-        citations = [f"{d.metadata.get('repo','')}/{d.metadata.get('path','')}" for d in rel_docs if d.metadata]
+        
+        # Generate citations with line ranges if available
+        citations = []
+        for d in rel_docs:
+            if not d.metadata:
+                continue
+            repo = d.metadata.get('repo', '')
+            path = d.metadata.get('path', '')
+            start_line = d.metadata.get('start_line')
+            end_line = d.metadata.get('end_line')
+            
+            if start_line is not None and end_line is not None:
+                citations.append(f"{repo}/{path}:{start_line}-{end_line}")
+            else:
+                citations.append(f"{repo}/{path}")
+        
         if not rel_docs:
             snippet = "(未检索到相关片段)"
             citations_text = "(无引用)"
